@@ -19,7 +19,7 @@ SUB_PORT="${SUB_PORT:-2096}"
 SNI="${SNI:-auto}"                 # auto=从候选伪装站中选择 TCP/443 延迟最低者
 TAG="${TAG:-vps}"
 SB_VER="${SB_VER:-}"              # 留空=自动取最新版
-SCRIPT_VERSION="v1.0.37"
+SCRIPT_VERSION="v1.0.38"
 SCRIPT_URL="https://raw.githubusercontent.com/wzjwzj11/vps-node/${SCRIPT_VERSION}/vps-node.sh"
 SCRIPT_LATEST_URL="https://raw.githubusercontent.com/wzjwzj11/vps-node/main/vps-node.sh"
 ACTION="${ACTION:-menu}"       # menu / install / sb-update / script-update / update / bbr / net-tune / net-reset / speed-test / trace-route / ip-check / status / csv-scan / node-info / uninstall
@@ -762,13 +762,104 @@ for c in curl tar openssl jq unzip; do command -v "$c" >/dev/null || NEED+=("$c"
 [[ "$HY2_PORT" == "auto" ]] && HY2_PORT="$(random_high_port)"
 choose_sni || { SNI="${SNI:-www.microsoft.com}"; warn "伪装域名自动选择失败，回退到 $SNI"; }
 
-# ---------- 1. 安装 sing-box (官方 GitHub Release) ----------
-for pair in "${VLESS_PORT}:tcp" "${ANYTLS_PORT}:tcp" "${HY2_PORT}:udp" "${SUB_PORT}:tcp"; do
-  p="${pair%%:*}"; proto="${pair##*:}"
-  if port_in_use "$p" "$proto" && ! systemctl is-active --quiet sing-box 2>/dev/null; then
-    warn "端口 $p/$proto 已被其他服务监听；后续 sing-box 启动可能失败"
+# ---------- 端口占用预检：安装前交互式解决，避免装完才失败 ----------
+port_owner() {
+  local port="$1" proto="$2" line="" proc=""
+  if [[ "$proto" == "tcp" ]]; then
+    line="$(ss -H -ltnp 2>/dev/null | awk -v p=":${port}" '$4 ~ (p"$") {print; exit}')"
+  else
+    line="$(ss -H -lunp 2>/dev/null | awk -v p=":${port}" '$5 ~ (p"$") {print; exit}')"
   fi
+  [[ -n "$line" ]] || return 1
+  proc="$(sed -n 's/.*users:((\"\([^"]*\)\",pid=\([0-9]*\).*/\1 (pid \2)/p' <<< "$line")"
+  [[ -n "$proc" ]] || proc="未知进程"
+  printf '%s' "$proc"
+}
+
+resolve_port_conflict() {
+  local port="$1" proto="$2" var_name="$3" owner answer newport
+  owner="$(port_owner "$port" "$proto" || true)"
+  [[ -n "$owner" ]] || return 0
+
+  echo
+  warn "端口 $port/$proto 已被占用: $owner"
+  if [[ ! -t 0 ]]; then
+    info "非交互模式，自动改用其他空闲端口"
+    answer=1
+  else
+    echo "  1) 自动改用其他空闲端口（推荐，不动原服务）"
+    echo "  2) 停止占用该端口的服务后继续使用 $port"
+    echo "  3) 取消安装，我自己处理"
+    read -r -p "请选择 [1/2/3]: " answer
+  fi
+  case "$answer" in
+    2)
+      local pid unit=""
+      pid="$(sed -n 's/.*pid \([0-9]*\).*/\1/p' <<< "$owner")"
+      if [[ -n "$pid" && -r "/proc/$pid/cgroup" ]]; then
+        unit="$(sed -n 's#.*/\([^/]*\.service\).*#\1#p' "/proc/$pid/cgroup" | head -1)"
+      fi
+      if [[ -n "$unit" ]]; then
+        info "停止服务: $unit"
+        systemctl disable --now "$unit" >/dev/null 2>&1 || systemctl stop "$unit" >/dev/null 2>&1 || true
+        sleep 1
+      elif [[ -n "$pid" ]]; then
+        info "未归属 systemd 服务，直接结束进程 $pid"
+        kill "$pid" 2>/dev/null || true
+        sleep 1
+        kill -9 "$pid" 2>/dev/null || true
+        sleep 1
+      fi
+      if port_owner "$port" "$proto" >/dev/null 2>&1; then
+        warn "端口 $port/$proto 仍被占用，将改用其他空闲端口"
+        if [[ "$proto" == "udp" ]]; then
+          newport="$(random_high_port)"
+        else
+          newport="$port"
+          while port_in_use "$newport" "$proto" || [[ "$newport" == "$SUB_PORT" ]]; do
+            newport=$((newport + 1))
+            ((newport > 65000)) && die "未找到空闲 TCP 端口"
+          done
+        fi
+        printf -v "$var_name" '%s' "$newport"
+        ok "已改用端口 $newport/$proto"
+      else
+        ok "端口 $port/$proto 已释放"
+      fi
+      ;;
+    1)
+      if [[ "$proto" == "udp" ]]; then
+        newport="$(random_high_port)"
+      else
+        newport="$port"
+        while port_in_use "$newport" "$proto" || [[ "$newport" == "$SUB_PORT" ]]; do
+          newport=$((newport + 1))
+          ((newport > 65000)) && die "未找到空闲 TCP 端口"
+        done
+      fi
+      printf -v "$var_name" '%s' "$newport"
+      ok "已改用端口 $newport/$proto"
+      ;;
+    *)
+      die "安装已取消（端口 $port/$proto 被 $owner 占用）"
+      ;;
+  esac
+}
+
+# 若本机已有 sing-box 在运行，先停掉，避免它自己占用端口被误判为冲突
+if systemctl is-active --quiet sing-box 2>/dev/null; then
+  info "检测到已有 sing-box 在运行，先停止以便重新配置端口..."
+  systemctl stop sing-box 2>/dev/null || true
+  sleep 1
+fi
+
+for pair in "VLESS_PORT:${VLESS_PORT}:tcp" "ANYTLS_PORT:${ANYTLS_PORT}:tcp" "HY2_PORT:${HY2_PORT}:udp" "SUB_PORT:${SUB_PORT}:tcp"; do
+  vname="${pair%%:*}"; rest="${pair#*:}"; p="${rest%%:*}"; proto="${rest##*:}"
+  resolve_port_conflict "$p" "$proto" "$vname" || die "端口 $p/$proto 冲突未解决"
 done
+info "端口检查通过: VLESS=${VLESS_PORT}/tcp AnyTLS=${ANYTLS_PORT}/tcp HY2=${HY2_PORT}/udp 订阅=${SUB_PORT}/tcp"
+
+# ---------- 1. 安装 sing-box (官方 GitHub Release) ----------
 
 INSTALL_DIR="/usr/local/bin"
 CONF_DIR="/etc/sing-box"
@@ -916,7 +1007,25 @@ systemctl daemon-reload
 systemctl enable sing-box >/dev/null 2>&1
 systemctl restart sing-box
 sleep 2
-systemctl is-active --quiet sing-box || { journalctl -u sing-box -n 30 --no-pager; die "sing-box 启动失败，见上方日志"; }
+if ! systemctl is-active --quiet sing-box; then
+  journalctl -u sing-box -n 30 --no-pager
+  echo
+  warn "诊断提示："
+  local _log
+  _log="$(journalctl -u sing-box -n 30 --no-pager 2>/dev/null || true)"
+  if grep -q 'address already in use' <<< "$_log"; then
+    local _p
+    for _p in "$VLESS_PORT" "$ANYTLS_PORT" "$SUB_PORT"; do
+      [[ -n "$(port_owner "$_p" tcp || true)" ]] && warn "  TCP $_p 被占用: $(port_owner "$_p" tcp)"
+    done
+    [[ -n "$(port_owner "$HY2_PORT" udp || true)" ]] && warn "  UDP $HY2_PORT 被占用: $(port_owner "$HY2_PORT" udp)"
+    warn "  处理办法: 停掉上面列出的服务后重新选择菜单 9，或指定其他端口，例如:"
+    warn "  VLESS_PORT=8443 ANYTLS_PORT=9443 bash <(curl -fsSL $SCRIPT_LATEST_URL)"
+  elif grep -q 'reality' <<< "$_log"; then
+    warn "  Reality 配置问题，请检查 /etc/sing-box/config.json 中的 server_name 与密钥"
+  fi
+  die "sing-box 启动失败，见上方日志"
+fi
 ok "sing-box 服务运行中 (开机自启)"
 
 # ---------- 5. 防火墙 + BBR ----------
