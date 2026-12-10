@@ -19,7 +19,7 @@ SUB_PORT="${SUB_PORT:-2096}"
 SNI="${SNI:-auto}"                 # auto=从候选伪装站中选择 TCP/443 延迟最低者
 TAG="${TAG:-vps}"
 SB_VER="${SB_VER:-}"              # 留空=自动取最新版
-SCRIPT_VERSION="v1.0.40"
+SCRIPT_VERSION="v1.0.41"
 SCRIPT_URL="https://raw.githubusercontent.com/wzjwzj11/vps-node/${SCRIPT_VERSION}/vps-node.sh"
 SCRIPT_LATEST_URL="https://raw.githubusercontent.com/wzjwzj11/vps-node/main/vps-node.sh"
 ACTION="${ACTION:-menu}"       # menu / install / sb-update / script-update / update / bbr / net-tune / net-reset / speed-test / trace-route / ip-check / status / csv-scan / node-info / reality-health / uninstall
@@ -701,7 +701,8 @@ EOF
   ok "脚本已更新: $current -> $new_version"
   ok "以后输入 sb 将运行本地新版脚本"
   ok "正在重新载入新版脚本..."
-  exec bash /usr/local/bin/vps-node.sh
+  # 清除 ACTION 再重载：否则 ACTION=script-update 会被 exec 继承，导致自我递归
+  exec env ACTION=menu bash /usr/local/bin/vps-node.sh
 }
 
 update_system() {
