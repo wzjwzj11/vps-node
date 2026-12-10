@@ -224,6 +224,23 @@ systemctl restart sing-box
 - 公网发布前请固定 sing-box 版本并自行核对 Release 校验和；默认通过 GitHub API 获取最新版。
 - VPS 服务商、所在地区及当地法律法规可能限制代理服务，请自行确认合规性。
 
+## Reality 目标健康检查
+
+菜单 `15` 或 `ACTION=reality-health` 会从 VPS 本机实际 dial 配置里的
+`reality.handshake.server`（伪装目标），报告 TCP 可达性与 TLS 握手延迟。
+
+Reality 服务端每次 TLS 握手都要连这个目标去借真实站点证书。目标一旦从本机
+不可达，VLESS 和 AnyTLS 会**同时**全部连不上，而 `systemctl status sing-box`
+依然是 `active`——客户端表现为握手无响应、延迟测试 `-1`。这类故障用本检查
+几秒内就能定位，不必逐个排查端口和防火墙。
+
+```bash
+sudo env ACTION=reality-health bash vps-node.sh
+```
+
+判定标准：TCP 或 TLS 探测返回 `-` 即目标不可用；TLS 超过 1500ms 会提示变慢。
+修复方式：菜单 `8` 重新扫描并选择域名，或 `sudo env SNI=<可达域名> ACTION=install`。
+
 ## 检查与卸载
 
 ```bash

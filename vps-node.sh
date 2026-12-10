@@ -19,10 +19,10 @@ SUB_PORT="${SUB_PORT:-2096}"
 SNI="${SNI:-auto}"                 # auto=从候选伪装站中选择 TCP/443 延迟最低者
 TAG="${TAG:-vps}"
 SB_VER="${SB_VER:-}"              # 留空=自动取最新版
-SCRIPT_VERSION="v1.0.38"
+SCRIPT_VERSION="v1.0.39"
 SCRIPT_URL="https://raw.githubusercontent.com/wzjwzj11/vps-node/${SCRIPT_VERSION}/vps-node.sh"
 SCRIPT_LATEST_URL="https://raw.githubusercontent.com/wzjwzj11/vps-node/main/vps-node.sh"
-ACTION="${ACTION:-menu}"       # menu / install / sb-update / script-update / update / bbr / net-tune / net-reset / speed-test / trace-route / ip-check / status / csv-scan / node-info / uninstall
+ACTION="${ACTION:-menu}"       # menu / install / sb-update / script-update / update / bbr / net-tune / net-reset / speed-test / trace-route / ip-check / status / csv-scan / node-info / reality-health / uninstall
 REALITYCHECKER_VERSION="${REALITYCHECKER_VERSION:-v2.2.3}"
 REALITYSCAN_DIR="${REALITYSCAN_DIR:-/root/reality-scan}"
 SNI_FILE="/etc/sing-box/reality_sni"
@@ -617,6 +617,48 @@ apply_reality_sni() {
   ok "VLESS 和 AnyTLS 已重启生效；新的节点链接可用菜单查询节点信息获取"
 }
 
+# Reality 伪装目标健康检查：服务端每次 TLS 握手都要 dial reality.handshake.server
+# 去借真实站点证书，目标一旦从本机不可达，VLESS/AnyTLS 会同时全挂
+# （客户端表现为握手无响应、延迟测试 -1，而 sing-box 自己仍是 active）。
+check_reality_health() {
+  local conf=/etc/sing-box/config.json
+  [[ -s "$conf" ]] || die "未找到 $conf，请先安装节点"
+  command -v jq >/dev/null 2>&1 || die "健康检查需要 jq"
+  command -v curl >/dev/null 2>&1 || die "健康检查需要 curl"
+
+  local targets
+  targets="$(jq -r '[.inbounds[] | select(.tls.reality.enabled==true) | .tls.reality.handshake.server] | unique | .[]' "$conf" 2>/dev/null)"
+  [[ -n "$targets" ]] || die "配置中没有启用 Reality 的入站"
+
+  info "Reality 伪装目标健康检查（从本机实际 dial，与客户端握手走同一条路径）"
+  local host tcp_ms tls_ms fail=0
+  while IFS= read -r host; do
+    [[ -n "$host" ]] || continue
+    read -r tcp_ms tls_ms <<< "$(probe_host "$host")"
+    if [[ ! "$tls_ms" =~ ^[0-9]+$ ]]; then
+      warn "$host  TLS 握手失败 —— 目标已不可用，所有 Reality 节点会同时连不上"
+      fail=1
+    elif ((tls_ms > 1500)); then
+      warn "$host  可达但握手很慢: TCP ${tcp_ms}ms / TLS ${tls_ms}ms"
+    else
+      ok "$host  可达: TCP ${tcp_ms}ms / TLS ${tls_ms}ms"
+    fi
+  done <<< "$targets"
+
+  local recent
+  recent="$(journalctl -u sing-box --since '-30 min' --no-pager 2>/dev/null | grep -c 'REALITY: failed to dial dest' || true)"
+  [[ "$recent" =~ ^[0-9]+$ ]] || recent=0
+  if ((recent > 0)); then
+    warn "最近 30 分钟有 ${recent} 次 REALITY dial dest 失败（公网扫描器也会触发；目标同时不可达才是故障）"
+  fi
+
+  if ((fail > 0)); then
+    warn "更换目标: sudo env SNI=<可达域名> ACTION=install bash vps-node.sh，或用菜单 8 重新扫描"
+    return 1
+  fi
+  ok "所有 Reality 目标健康"
+}
+
 show_status() {
   echo "========== VPS 节点状态 =========="
   . /etc/os-release 2>/dev/null || true
@@ -1072,7 +1114,7 @@ INFO_FILE="/root/node_info_$(date +%Y%m%d).txt"
   echo "--- Hysteria2 ---"
   echo "端口:          $HY2_PORT/udp"
   echo "密码:          $HY2_PASS"
-  echo "sni:           $SNI (自签证书, 客户端需允许不安全/insecure)"
+  echo "sni:           $PUB_IP (自签证书, 客户端必须 insecure=1 或跳过证书验证)"
   echo "--- 订阅地址 ---"
   echo "$SUB_LINK"
   echo "--- 分享链接 ---"
@@ -1107,6 +1149,7 @@ if [[ "$ACTION" == "menu" ]]; then
     echo "12. 更新本机脚本"
     echo "13. 恢复网络参数"
     echo "14. 卸载 sing-box"
+    echo "15. Reality 目标健康检查"
     echo "0. 退出"
     read -r -p "请选择: " choice
     case "$choice" in
@@ -1124,6 +1167,7 @@ if [[ "$ACTION" == "menu" ]]; then
       12) update_script ;;
       13) network_reset ;;
       14) uninstall_singbox ;;
+      15) check_reality_health || true ;;
       0) echo "已退出管理脚本"; exit 0 ;;
       *) echo "无效选择"; continue ;;
     esac
@@ -1138,6 +1182,7 @@ else
     ip-check|ipquality) check_ip_quality ;;
     csv-scan) reality_checker_csv ;;
     node-info) show_node_info ;;
+    reality-health|health|sni-health) check_reality_health ;;
     script-update) update_script ;;
     sb-update) install_singbox "sb-update" ;;
     bbr) enable_bbr ;;
@@ -1145,7 +1190,7 @@ else
     net-reset) network_reset ;;
     uninstall) uninstall_singbox ;;
     install) install_singbox "install" ;;
-    *) die "ACTION 只能是 menu/install/sb-update/script-update/update/bbr/net-tune/net-reset/speed-test/trace-route/ip-check/status/csv-scan/node-info/uninstall" ;;
+    *) die "ACTION 只能是 menu/install/sb-update/script-update/update/bbr/net-tune/net-reset/speed-test/trace-route/ip-check/status/csv-scan/node-info/reality-health/uninstall" ;;
   esac
   exit 0
 fi
