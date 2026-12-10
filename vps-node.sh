@@ -19,7 +19,7 @@ SUB_PORT="${SUB_PORT:-2096}"
 SNI="${SNI:-auto}"                 # auto=从候选伪装站中选择 TCP/443 延迟最低者
 TAG="${TAG:-vps}"
 SB_VER="${SB_VER:-}"              # 留空=自动取最新版
-SCRIPT_VERSION="v1.0.39"
+SCRIPT_VERSION="v1.0.40"
 SCRIPT_URL="https://raw.githubusercontent.com/wzjwzj11/vps-node/${SCRIPT_VERSION}/vps-node.sh"
 SCRIPT_LATEST_URL="https://raw.githubusercontent.com/wzjwzj11/vps-node/main/vps-node.sh"
 ACTION="${ACTION:-menu}"       # menu / install / sb-update / script-update / update / bbr / net-tune / net-reset / speed-test / trace-route / ip-check / status / csv-scan / node-info / reality-health / uninstall
@@ -731,7 +731,11 @@ uninstall_singbox() {
 pause_and_return() {
   echo
   local key=""
-  read -r -p "按回车键返回主菜单，输入 0 退出: " key
+  if ! read -r -p "按回车键返回主菜单，输入 0 退出: " key; then
+    echo
+    info "标准输入已结束，退出管理脚本"
+    exit 0
+  fi
   if [[ "$key" == "0" ]]; then
     echo "已退出管理脚本"
     exit 0
@@ -1151,7 +1155,11 @@ if [[ "$ACTION" == "menu" ]]; then
     echo "14. 卸载 sing-box"
     echo "15. Reality 目标健康检查"
     echo "0. 退出"
-    read -r -p "请选择: " choice
+    if ! read -r -p "请选择: " choice; then
+      echo
+      info "标准输入已结束，退出管理脚本"
+      exit 0
+    fi
     case "$choice" in
       1) show_status ;;
       2) update_system ;;
